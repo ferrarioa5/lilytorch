@@ -72,21 +72,48 @@ def _kernel_extensions():
     #   gates in test_native_step_region.py to 2 ULP (2.38e-7 vs a 2e-7 tol),
     #   failing 9 of them -- those gates are the correctness contract of the
     #   native port, and they are not worth trading for an unmeasurable win.
-    extra_compile_args = {
-        "cxx": [
-            "-O0" if debug_mode else "-O3",
-            "-fdiagnostics-color=always",
-        ],
-        "nvcc": [("-O0" if debug_mode else "-O3")],
-    }
-    extra_link_args = []
-    if use_openmp:
-        extra_compile_args["cxx"].append("-fopenmp")
-        extra_link_args.append("-fopenmp")
-    if debug_mode:
-        extra_compile_args["cxx"].append("-g")
-        extra_compile_args["nvcc"].append("-g")
-        extra_link_args.extend(["-O0", "-g"])
+    if os.name == "nt":
+        # MSVC (Windows).  cl.exe only *warns* about the GCC flags in the
+        # branch below and drops them, which would silently produce an
+        # unoptimised (/Od is its default) single-threaded extension.  It also
+        # does not know GCC's ``__restrict__`` spelling used in the .cpp/.h
+        # sources (nvcc handles it on its own for the .cu files).
+        # ``/openmp`` defines ``_OPENMP`` -- see the at::parallel_for note above.
+        # CUDA 13's CCCL headers refuse cl.exe's traditional preprocessor, so
+        # nvcc's host pass needs ``/Zc:preprocessor``.
+        extra_compile_args = {
+            "cxx": [
+                "/Od" if debug_mode else "/O2",
+                "/D__restrict__=__restrict",
+            ],
+            "nvcc": [
+                "-O0" if debug_mode else "-O3",
+                "-Xcompiler", "/Zc:preprocessor",
+            ],
+        }
+        extra_link_args = []
+        if use_openmp:
+            extra_compile_args["cxx"].append("/openmp")
+        if debug_mode:
+            extra_compile_args["cxx"].append("/Zi")
+            extra_compile_args["nvcc"].append("-g")
+            extra_link_args.append("/DEBUG")
+    else:
+        extra_compile_args = {
+            "cxx": [
+                "-O0" if debug_mode else "-O3",
+                "-fdiagnostics-color=always",
+            ],
+            "nvcc": [("-O0" if debug_mode else "-O3")],
+        }
+        extra_link_args = []
+        if use_openmp:
+            extra_compile_args["cxx"].append("-fopenmp")
+            extra_link_args.append("-fopenmp")
+        if debug_mode:
+            extra_compile_args["cxx"].append("-g")
+            extra_compile_args["nvcc"].append("-g")
+            extra_link_args.extend(["-O0", "-g"])
 
     here = os.path.dirname(os.path.abspath(__file__))
     csrc = os.path.join("lilytorch", "src", "csrc")

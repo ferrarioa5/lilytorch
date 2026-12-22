@@ -32,6 +32,7 @@ dependencies = [
     "scipy",
     "matplotlib",
     "h5py",
+    "pyyaml",
     "scikit-image",
     "tqdm",
     "imageio",

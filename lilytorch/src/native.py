@@ -18,6 +18,8 @@ __all__ = [
     "sl_advect_3d",
     "diffuse_add",
     "streaming_sdf_forces_post_2d",
+    "streaming_sdf_forces_cv_2d",
+    "streaming_sdf_forces_cv_3d",
     "apply_bcs_2d",
     "interp_2d",
     "interp_3d",
@@ -47,6 +49,24 @@ _MW_DUMMY_NATIVE: dict = {}
 # The kernels test ``numel() > 1``, so this is how a caller says "no owner
 # field" without the schema needing an optional tensor.
 _OWNER_DUMMY_NATIVE: dict = {}
+
+
+# Persistent 1-element placeholder for an absent ``rho_face`` (the CV readout
+# kernels test ``numel() > 1``; uniform density then reads ``rho_field``).
+_RHO_FACE_DUMMY_NATIVE: dict = {}
+
+
+def _rho_face_or_dummy(rho_face, ref: torch.Tensor) -> torch.Tensor:
+    """``rho_face``, or the persistent no-face-density placeholder on ``ref``'s
+    device and dtype."""
+    if rho_face is not None:
+        return rho_face
+    key = (ref.device, ref.dtype)
+    d = _RHO_FACE_DUMMY_NATIVE.get(key)
+    if d is None:
+        d = torch.zeros(1, dtype=ref.dtype, device=ref.device)
+        _RHO_FACE_DUMMY_NATIVE[key] = d
+    return d
 
 
 def _owner_or_dummy(owner_cc, ref: torch.Tensor) -> torch.Tensor:
@@ -94,8 +114,8 @@ def streaming_sdf_forces_post_3d(
 
     ``sample_offset_pressure`` / ``sample_offset_friction``: the iso-surface
     ``φ = offset`` (metres) on which each channel's smoothed delta is centred.
-    The Maertens & Weymouth convention — and hence the production default —
-    is ``(0, eps_multiplier*h)``: pressure on the body surface, σ shifted out
+    lilytorch's own convention — and hence the production default — is
+    ``(0, eps_multiplier*h)``: pressure on the body surface, σ shifted out
     of the BDIM band where ε(u_blend) ≈ μ0·ε(u_fluid) contaminates it.  They
     are separate arguments because a like-for-like comparison against the
     lagrangian readout requires pinning both readouts to the same locations.
@@ -459,6 +479,90 @@ def streaming_sdf_forces_post_2d(
         float(eps_body),
         float(sample_offset_pressure), float(sample_offset_friction),
         float(h2), int(delta_order),
+        int(force_submethod), float(ph_tau),
+        _owner_or_dummy(owner_cc, sdf_cc), out,
+    )
+
+
+def streaming_sdf_forces_cv_2d(
+        F_flat: Tensor, F_offsets: Tensor,
+        body_shapes: Tensor, body_meta: Tensor, kin: Tensor,
+        aabb_lo: Tensor, aabb_dim: Tensor,
+        gx: Tensor, gy: Tensor,
+        h_grid: float, max_vol_per_body: int,
+        sdf_cc: Tensor, interp_method: int,
+        u: Tensor, v: Tensor, p: Tensor,
+        nu_rho_field: Tensor, rho_field: Tensor,
+        eps_body: float, sample_offset_pressure: float, cv_offset: float,
+        gravity: tuple, cell_vol: float,
+        out: Tensor,
+        force_submethod: int = 0, ph_tau: float = 0.0,
+        owner_cc: Tensor = None, rho_face: Tensor = None) -> None:
+    """2-D control-volume force readout (see ``csrc/common/cv_forces.h``).
+
+    Accumulates into ``out`` (float64, ``(B, 9)``), per body:
+
+    * ``[0:3]`` wall pressure ``-p ∇H(φ - sample_offset_pressure)`` and its
+      moment — the legacy pressure record of ``streaming_sdf_forces_post_2d``,
+      bit for bit on the same inputs;
+    * ``[3:6]`` the contour terms on ``φ = cv_offset``: viscous stress, the
+      pressure between the two contours (residual form), the momentum flux
+      relative to the body and the weight of the fluid in the ring;
+    * ``[6:9]`` the fluid momentum ``P`` inside the contour and its moment.
+
+    Force on the body = ``out[0:2] + out[3:5] - dP/dt``; torque about the
+    kin centre adds ``- dL/dt - V_c × P``.  The caller does the time
+    derivative.  ``rho_field`` is a 1-element tensor (uniform density) or a
+    cell-centred field.  ``rho_face`` (variable density, e.g. two-phase) is the
+    projection's face densities, ``(2, Nx, Ny)`` in the velocity layout
+    (``[0][i]`` is the x-face at the low side of cell ``i``); when given, the
+    weight, momentum and flux terms use it instead of ``rho_field``, so the
+    readout weighs the fluid with the density its pressure balances.
+    ``gravity`` is ``(gx, gy)``, non-zero only when the pressure carries the
+    hydrostatic head (legacy uniform body force).
+    ``cell_vol`` scales the sums (h²).  The remaining arguments are those of
+    :func:`streaming_sdf_forces_post_2d`.
+    """
+    gxv, gyv = (float(c) for c in gravity)
+    return torch.ops.lilytorch_kernels.streaming_sdf_forces_cv_2d.default(
+        F_flat, F_offsets, body_shapes, body_meta, kin,
+        aabb_lo, aabb_dim, gx, gy, float(h_grid), int(max_vol_per_body),
+        sdf_cc, int(interp_method),
+        u, v, p, nu_rho_field, rho_field, _rho_face_or_dummy(rho_face, sdf_cc),
+        float(eps_body), float(sample_offset_pressure), float(cv_offset),
+        gxv, gyv, float(cell_vol),
+        int(force_submethod), float(ph_tau),
+        _owner_or_dummy(owner_cc, sdf_cc), out,
+    )
+
+
+def streaming_sdf_forces_cv_3d(
+        F_flat: Tensor, F_offsets: Tensor,
+        body_shapes: Tensor, body_meta: Tensor, kin: Tensor,
+        aabb_lo: Tensor, aabb_dim: Tensor,
+        gx: Tensor, gy: Tensor, gz: Tensor,
+        h_grid: float, max_vol_per_body: int,
+        sdf_cc: Tensor, interp_method: int,
+        u: Tensor, v: Tensor, w: Tensor, p: Tensor,
+        nu_rho_field: Tensor, rho_field: Tensor,
+        eps_body: float, sample_offset_pressure: float, cv_offset: float,
+        gravity: tuple, cell_vol: float,
+        out: Tensor,
+        force_submethod: int = 0, ph_tau: float = 0.0,
+        owner_cc: Tensor = None, rho_face: Tensor = None) -> None:
+    """3-D control-volume force readout; ``out`` is float64 ``(B, 18)``:
+    ``[0:3]`` wall-pressure force, ``[3:6]`` its moment, ``[6:9]`` contour
+    terms, ``[9:12]`` their moment, ``[12:15]`` fluid momentum ``P``,
+    ``[15:18]`` its moment ``L``.  ``rho_face`` is ``(3, Nx, Ny, Nz)``.  See
+    :func:`streaming_sdf_forces_cv_2d`."""
+    gxv, gyv, gzv = (float(c) for c in gravity)
+    return torch.ops.lilytorch_kernels.streaming_sdf_forces_cv_3d.default(
+        F_flat, F_offsets, body_shapes, body_meta, kin,
+        aabb_lo, aabb_dim, gx, gy, gz, float(h_grid), int(max_vol_per_body),
+        sdf_cc, int(interp_method),
+        u, v, w, p, nu_rho_field, rho_field, _rho_face_or_dummy(rho_face, sdf_cc),
+        float(eps_body), float(sample_offset_pressure), float(cv_offset),
+        gxv, gyv, gzv, float(cell_vol),
         int(force_submethod), float(ph_tau),
         _owner_or_dummy(owner_cc, sdf_cc), out,
     )

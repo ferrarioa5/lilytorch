@@ -1658,6 +1658,10 @@ class BodyAnalytical(Body):
             ang_vel_x = _safe_grad(wx, t_var)
             ang_vel_y = _safe_grad(wy, t_var)
             ang_vel_z = _safe_grad(wz, t_var)
+            # Cached for the eulerian force readout (kin row), as in 2-D: the
+            # control-volume readout needs the body velocity the BDIM imposes.
+            self._pose_lin_vel = (lin_vel_x, lin_vel_y, lin_vel_z)
+            self._pose_ang_vel = (ang_vel_x, ang_vel_y, ang_vel_z)
 
             # SDF evaluation (meshgrid broadcasting, no flatten)
             def _eval_sdf(X, Y, Z):
@@ -2139,6 +2143,27 @@ class BodyFishExperimental(Body):
             index = False,
         )
 
+def _mesh_tag(mesh_file):
+    """Name of a mesh's cached SDF tables: its file name up to the first dot.
+    ``os.path.basename`` splits on the platform's separators (both ``\\`` and
+    ``/`` on Windows), so a Windows path names its tables as a POSIX one does;
+    splitting on ``/`` alone kept the whole Windows path, drive colon included,
+    in the table file names."""
+    return os.path.basename(mesh_file).split('.')[0]
+
+
+def _extend_axis(axis, extra):
+    """Extend a uniform sample axis by whole samples on both sides, so that it
+    reaches at least ``extra`` further; the existing samples are kept as they
+    are (bit for bit), only new ones are added beyond them."""
+    if extra <= 0 or axis.size < 2:
+        return axis
+    d = axis[1] - axis[0]
+    k = int(np.ceil(extra / d - 1e-9))
+    steps = d * np.arange(1, k + 1)
+    return np.concatenate([axis[0] - steps[::-1], axis, axis[-1] + steps])
+
+
 class BodyMesh(Body):
     """Immersed body whose SDF is derived from a triangle-mesh file.
 
@@ -2169,11 +2194,20 @@ class BodyMesh(Body):
         # on the simulation grid.  The sampling domain is sized per-axis:
         # each axis covers the bounding-box span plus padding on each side.
         # The Heaviside band extends eps from the surface and normals need
-        # ~2 extra cells, so pad ≈ eps + 2*h suffices; the interpolator
-        # uses fill_value="nearest" for anything beyond.
+        # ~2 extra cells, so pad ≈ eps + 2*h suffices for the BDIM; the
+        # interpolator uses fill_value="nearest" for anything beyond.
+        # ``reach``: the control-volume force readout reads phi further out,
+        # to its contour band phi = d + eps (d = 2*eps by default) plus one
+        # cell for its gradient stencil, 3*eps + h.  Beyond the table the
+        # sampled SDF is clamped to the edge value, so a table that stops
+        # short of the contour band leaves the contour open.  The pad still
+        # sets the sample positions; the table is then extended by whole
+        # samples to ``reach`` (``_extend_axis``), so the samples near the
+        # body, and with them the BDIM geometry, are unchanged.
         bb = self.m2s.bounding_box()
         target_spacing = self.h / 2.0
         self.pad = float(self.eps + 2 * self.h)
+        self.reach = float(max(self.pad, 3 * self.eps + self.h))
 
         if nsamples is None:
             span_x = (bb[0, 1] - bb[0, 0]) + 2 * self.pad
@@ -2220,6 +2254,10 @@ class BodyMesh(Body):
         half_y = (self.bb[1, 1] - self.bb[1, 0]) / 2 + pad
         xnp = np.linspace(cx_bb - half_x, cx_bb + half_x, self.nsamples)
         ynp = np.linspace(cy_bb - half_y, cy_bb + half_y, self.msamples)
+        # out to the control-volume readout's reach (see __init__)
+        xnp = _extend_axis(xnp, self.reach - pad)
+        ynp = _extend_axis(ynp, self.reach - pad)
+        self.nsamples, self.msamples = len(xnp), len(ynp)
 
         X, Y = np.meshgrid(xnp, ynp, indexing="ij")
         xflat = X.flatten()
@@ -2319,7 +2357,7 @@ class BodyMesh(Body):
         print(f"Computing the interpolation functions for {self.mesh_file}")
 
         os.makedirs(self.save_folder, exist_ok=True)
-        mesh_tag = self.mesh_file.split('/')[-1].split('.')[0]
+        mesh_tag = _mesh_tag(self.mesh_file)
         np.save(os.path.join(self.save_folder, f"xnp_{mesh_tag}.npy"), xnp)
         np.save(os.path.join(self.save_folder, f"ynp_{mesh_tag}.npy"), ynp)
         np.save(os.path.join(self.save_folder, f"sdf_val_{mesh_tag}.npy"), sdf_val)
@@ -2338,6 +2376,9 @@ class BodyMesh(Body):
         xnp = np.linspace(centres[0] - halves[0], centres[0] + halves[0], self.nsamples)
         ynp = np.linspace(centres[1] - halves[1], centres[1] + halves[1], self.msamples)
         znp = np.linspace(centres[2] - halves[2], centres[2] + halves[2], self.ksamples)
+        # out to the control-volume readout's reach (see __init__)
+        xnp, ynp, znp = (_extend_axis(a, self.reach - float(pad)) for a in (xnp, ynp, znp))
+        self.nsamples, self.msamples, self.ksamples = len(xnp), len(ynp), len(znp)
 
         X, Y, Z = np.meshgrid(xnp, ynp, znp, indexing="ij")
         query_pts = np.stack([X.flatten(), Y.flatten(), Z.flatten()], axis=1).astype(np.float32)
@@ -2377,7 +2418,7 @@ class BodyMesh(Body):
 
         print(f"  Saving 3-D interpolation data for {self.mesh_file}")
         os.makedirs(self.save_folder, exist_ok=True)
-        mesh_tag = self.mesh_file.split('/')[-1].split('.')[0]
+        mesh_tag = _mesh_tag(self.mesh_file)
         np.save(os.path.join(self.save_folder, f"xnp_{mesh_tag}.npy"), xnp)
         np.save(os.path.join(self.save_folder, f"ynp_{mesh_tag}.npy"), ynp)
         np.save(os.path.join(self.save_folder, f"znp_{mesh_tag}.npy"), znp)
@@ -2429,7 +2470,7 @@ class BodyMesh(Body):
         ax.set_aspect("equal")
         fig.colorbar(cf, ax=ax)
 
-        fig.suptitle(f"3-D SDF slices: {self.mesh_file.split('/')[-1]}", fontsize=13)
+        fig.suptitle(f"3-D SDF slices: {os.path.basename(self.mesh_file)}", fontsize=13)
         fig.tight_layout()
         plt.show()
 
@@ -2454,14 +2495,14 @@ class BodyMesh(Body):
             ax3d.set_ylim(ynp[0], ynp[-1])
             ax3d.set_zlim(znp[0], znp[-1])
             ax3d.set_xlabel("x"); ax3d.set_ylabel("y"); ax3d.set_zlabel("z")
-            ax3d.set_title(f"SDF=0 isosurface: {self.mesh_file.split('/')[-1]}")
+            ax3d.set_title(f"SDF=0 isosurface: {os.path.basename(self.mesh_file)}")
             plt.show()
         except (RuntimeError, ValueError) as e:
             logger.warning("Could not extract isosurface: %s", e)
 
     def initialize(self):
         """Load pre-computed SDF data and build the interpolation function."""
-        mesh_tag = self.mesh_file.split('/')[-1].split('.')[0]
+        mesh_tag = _mesh_tag(self.mesh_file)
 
         xnp = np.load(os.path.join(self.save_folder, f"xnp_{mesh_tag}.npy"))
         ynp = np.load(os.path.join(self.save_folder, f"ynp_{mesh_tag}.npy"))

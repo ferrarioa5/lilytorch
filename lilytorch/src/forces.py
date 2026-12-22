@@ -25,9 +25,27 @@ import torch
 from lilytorch.src.native import (
     lagrangian_forces_2d as _lagrangian_forces_2d_kernel,
     lagrangian_forces_3d as _lagrangian_forces_3d_kernel,
+    streaming_sdf_forces_cv_2d,
+    streaming_sdf_forces_cv_3d,
     streaming_sdf_forces_post_2d,
     streaming_sdf_forces_post_3d,
 )
+
+
+def _cv_margin(self, comp):
+    """Distance beyond the body surface the readout reads ``phi`` up to.
+
+    The legacy readout stops at ``eps + 4h``.  The control-volume readout
+    also needs its contour band, ``phi`` up to ``d + eps`` (plus one cell for
+    the gradient stencil), to be inside the body's SDF template and the force
+    AABB: beyond the template the sampled SDF is clamped, and a contour that
+    crosses the clamp would not close.
+    """
+    h = float(self.h)
+    base = float(comp.eps) + 4.0 * h
+    if getattr(self, 'force_readout', 'surface') != 'control_volume':
+        return base
+    return max(base, float(self.force_cv_offset) + float(comp.eps) + 2.0 * h)
 
 
 # ======================================================================
@@ -80,8 +98,9 @@ def _analytical_stream_static(self, comp, D):
         # box edge and read a body-local SDF that is far too small, so the
         # partition of unity drops the cell and its share of the force is
         # simply lost.  The handler's mesh branch pads for the same reason
-        # (``local_aabb_lo = cnt.min - (eps + 4h)``).
-        pad = float(comp.eps) + 4.0 * h
+        # (``local_aabb_lo = cnt.min - (eps + 4h)``).  The control-volume
+        # readout reads further out, to its contour band (``_cv_margin``).
+        pad = _cv_margin(self, comp)
         lo = local_aabb[0].cpu() - pad
         hi = local_aabb[1].cpu() + pad
         # h/2 sampling, matching the handler's analytical branch.
@@ -135,79 +154,106 @@ def np_prod(vals):
     return out
 
 
+def _analytical_aabb_static(self, comp, D):
+    """Pose-independent part of the analytical force AABB, built once (host).
+
+    Each body's box is a cube of half-width ``reach`` = (largest distance from
+    the body origin to a corner of ``local_aabb``) + the BDIM band, so it holds
+    the body at ANY rotation and only its corner moves with the pose.  Fixed
+    extents keep the per-step pack on the device (no host sync) and the launch
+    size ``max_vol`` constant.
+    """
+    cached = getattr(comp, '_analytical_aabb_static', None)
+    if cached is not None and cached['D'] == D:
+        return cached
+    anames = ('x', 'y', 'z')[:D]
+    g_1d = tuple(getattr(comp, f'g{a}_1d', None) for a in anames)
+    if any(g is None for g in g_1d):
+        g_1d = tuple(getattr(comp, a) for a in anames)
+    h = float(self.h)
+    band = _cv_margin(self, comp)
+    reach, dims = [], []
+    for body in comp.bodies:
+        la = getattr(body, 'local_aabb', None)
+        lo_l = la[0].to(torch.float64).cpu()
+        hi_l = la[1].to(torch.float64).cpu()
+        corners = torch.cartesian_prod(
+            *[torch.stack([lo_l[i], hi_l[i]]) for i in range(D)]).reshape(-1, D)
+        r = float(corners.norm(dim=1).max()) + band
+        reach.append(r)
+        dims.append([int(math.ceil(2.0 * r / h)) + 3] * D)
+    opt = dict(device=self.device)
+    st = {
+        'D': D,
+        'g_1d': g_1d,
+        'gs': torch.tensor([int(g.numel()) for g in g_1d], dtype=torch.int64, **opt),
+        'g0': torch.tensor([float(g[0]) for g in g_1d], dtype=self.dtype, **opt),
+        'reach': torch.tensor(reach, dtype=self.dtype, **opt)[:, None],
+        'dims': torch.tensor(dims, dtype=torch.int64, **opt),
+        'max_vol': max(int(np_prod(d)) for d in dims) if dims else 0,
+    }
+    comp._analytical_aabb_static = st
+    return st
+
+
 def _analytical_stream_step(self, comp, D):
     """Pack the per-step ``kin`` / AABB tensors for analytical bodies.
+
+    Called every step (see ``_require_stream_meta``), so it stays on the
+    device: no ``float()`` / ``.cpu()`` of a CUDA tensor, which would be a host
+    sync per call.
 
     ``kin`` row layout is fixed by the kernels and must match
     ``BDIMhandler._update_streaming_multi`` exactly::
 
         [R^T (D*D) | body_pos (D) | com_pos (D) | lin_vel (D) | ang (3|1)]
     """
-    B = len(comp.bodies)
-    anames = ('x', 'y', 'z')[:D]
-    g_1d = tuple(getattr(comp, f'g{a}_1d', None) for a in anames)
-    if any(g is None for g in g_1d):
-        g_1d = tuple(getattr(comp, a) for a in anames)
-    gs = tuple(int(g.numel()) for g in g_1d)
-
-    wRT = D * D
+    st = _analytical_aabb_static(self, comp, D)
+    dt_, dev = self.dtype, self.device
     ang_w = 3 if D == 3 else 1
-    kin = torch.zeros((B, wRT + 3 * D + ang_w), dtype=self.dtype,
-                      device=self.device)
-    i_lo = torch.zeros((B, D), dtype=torch.int64)
-    i_hi = torch.zeros((B, D), dtype=torch.int64)
-    h = float(self.h)
-    band = float(comp.eps) + 4.0 * h
-
-    for b, body in enumerate(comp.bodies):
+    zeros = lambda n: torch.zeros(n, dtype=dt_, device=dev)
+    rows, pos_all = [], []
+    for body in comp.bodies:
         rot = getattr(body, '_pose_rot', None)
         transl = getattr(body, '_pose_transl', None)
         if rot is None or transl is None:
             return None
-        R = rot.to(dtype=self.dtype, device=self.device)
-        kin[b, 0:wRT] = R.T.reshape(-1)
-        pos = torch.as_tensor([float(transl[i]) for i in range(D)],
-                              dtype=self.dtype, device=self.device)
-        o = wRT
-        kin[b, o:o + D] = pos; o += D
+        R = rot.to(dtype=dt_, device=dev)
+        pos = transl.reshape(-1)[:D].to(dtype=dt_, device=dev)
         com = getattr(body, 'com_pos', None)
-        kin[b, o:o + D] = (com[:D].to(self.dtype) if com is not None
-                           and com.numel() >= D else pos)
-        o += D
+        com = (com.reshape(-1)[:D].to(dtype=dt_, device=dev)
+               if com is not None and com.numel() >= D else pos)
         lv = getattr(body, '_pose_lin_vel', None)
+        lin = zeros(D)
         if lv is not None:
-            for i in range(min(D, len(lv))):
-                kin[b, o + i] = float(lv[i])
-        o += D
+            n = min(D, len(lv))
+            lin = torch.cat([torch.stack([torch.as_tensor(c, dtype=dt_, device=dev).reshape(())
+                                          for c in lv[:n]]), zeros(D - n)])
         av = getattr(body, '_pose_ang_vel', None)
-        if av is not None and ang_w == 1:
-            kin[b, o] = float(av)
-
-        # World AABB: local box corners rotated into world, plus the BDIM band.
-        la = getattr(body, 'local_aabb', None)
-        lo_l = la[0].to(self.dtype).cpu()
-        hi_l = la[1].to(self.dtype).cpu()
-        corners = torch.cartesian_prod(
-            *[torch.stack([lo_l[i], hi_l[i]]) for i in range(D)])
-        corners = corners.reshape(-1, D).to(self.dtype)
-        world = (R.cpu() @ corners.T).T + pos.cpu()
-        wlo = world.min(dim=0).values - band
-        whi = world.max(dim=0).values + band
-        for i in range(D):
-            g = g_1d[i]
-            g0 = float(g[0])
-            i_lo[b, i] = int(max(0, math.floor((float(wlo[i]) - g0) / h)))
-            i_hi[b, i] = int(min(gs[i], math.ceil((float(whi[i]) - g0) / h) + 1))
-    i_hi = torch.maximum(i_hi, i_lo)
-    dims = i_hi - i_lo
+        if av is None:
+            ang = zeros(ang_w)
+        elif ang_w == 1:
+            ang = torch.as_tensor(av, dtype=dt_, device=dev).reshape(1)
+        else:   # 3-D: (wx, wy, wz), the rates BodyAnalytical.update imposes
+            ang = torch.stack([torch.as_tensor(c, dtype=dt_, device=dev).reshape(())
+                               for c in av])
+        rows.append(torch.cat([R.T.reshape(-1), pos, com, lin, ang]))
+        pos_all.append(pos)
+    kin = torch.stack(rows)
+    P = torch.stack(pos_all)                                   # (B, D)
+    lo_raw = torch.floor((P - st['reach'] - st['g0']) / float(self.h)).to(torch.int64)
+    hi = torch.minimum(lo_raw + st['dims'], st['gs'])
+    lo = torch.minimum(lo_raw.clamp(min=0), st['gs'])
     kstep = {
         'kin': kin,
-        'aabb_lo': i_lo.to(self.device),
-        'aabb_dim': dims.to(self.device),
-        'max_vol': int(dims.prod(dim=1).max()) if B > 0 else 0,
+        'aabb_lo': lo,
+        'aabb_dim': (hi - lo).clamp(min=0),
+        'max_vol': st['max_vol'],
+        # built from this step's pose: _require_stream_meta rebuilds it each call
+        'analytical': True,
     }
-    for i, a in enumerate(anames):
-        kstep[f'g{a}'] = g_1d[i]
+    for i, a in enumerate(('x', 'y', 'z')[:D]):
+        kstep[f'g{a}'] = st['g_1d'][i]
     comp._kernel_step = kstep
     return kstep
 
@@ -219,7 +265,14 @@ def _require_stream_meta(self, comp, D):
     attr = '_kernel_static_3d' if D == 3 else '_kernel_static_2d'
     step = getattr(comp, '_kernel_step', None)
     static = getattr(comp, attr, None)
-    if step is not None and static is not None:
+    # A step packed by the BDIM handler is current: the handler repacks it every
+    # step.  A step packed here (``analytical``) is NOT: it holds the pose, the
+    # torque centre and the force AABB of the step it was built on, so reusing
+    # it freezes the readout at the body's first position (a moving body then
+    # leaves the AABB and loses part of its band; torque is taken about the old
+    # centre).  Rebuild it every call.  The static descriptors (the body-local
+    # SDF template) are pose-independent and stay cached.
+    if step is not None and static is not None and not step.get('analytical', False):
         return static, step
     static = _analytical_stream_static(self, comp, D)
     step = _analytical_stream_step(self, comp, D) if static is not None else None
@@ -237,6 +290,149 @@ def _require_stream_meta(self, comp, D):
 
 
 # ======================================================================
+# Control-volume readout helpers
+# ======================================================================
+#
+# ``force_readout: "control_volume"`` (the default) closes a momentum balance
+# on the region inside the contour phi = d that moves with the body (see
+# csrc/common/cv_forces.h for the formulation and the per-cell terms).  The
+# kernel returns the wall pressure, the contour terms and the fluid momentum P
+# (with its moment L) inside the contour; the time derivative is taken here,
+# from the value of the previous step:
+#
+#     F = F_pw + F_q - dP/dt
+#     M = M_pw + M_q - dL/dt - V_c x P          (about the moving body centre)
+#
+# The pressure record keeps the wall pressure F_pw (bit for bit the legacy
+# pressure record); the friction record carries the rest, F - F_pw, which is
+# the wall friction the legacy readout under-reads.
+
+
+def _cv_check_reach(self, comp, sm, D):
+    """Warn (once per composite) when a body's SDF template stops short of the
+    contour band.
+
+    Beyond its template the kernels clamp a body's SDF to the template's edge
+    value.  The contour is the band ``phi`` in ``(d - eps, d + eps)``; where the
+    edge value is below ``d + eps`` the clamped band runs on to the edge of the
+    force AABB, the contour does not close and the load is wrong.  Mesh tables
+    built before ``BodyMesh`` extended them to ``3*eps + h`` (``BodyMesh.reach``;
+    reloaded with ``compute_interp=False``), or a ``force_cv_offset_cells``
+    beyond the default, can hit this.  One host sync, on the first call only.
+    """
+    need = float(self.force_cv_offset) + float(comp.eps)
+    key = (D, need)
+    if getattr(comp, '_cv_reach_checked', None) == key:
+        return
+    comp._cv_reach_checked = key
+    tol = 1e-2 * float(self.h)
+    shapes = sm['body_shapes'].tolist()
+    offs = sm['F_offsets'].tolist()
+    short = []
+    for b, shape in enumerate(shapes):
+        F = sm['F_flat'][offs[b]:offs[b + 1]].view(*shape)
+        edge = min(float(F.select(a, i).min())
+                   for a in range(D) for i in (0, -1))
+        if edge < need - tol:
+            short.append((b, edge))
+    if short:
+        import warnings
+        h = float(self.h)
+        worst = min(e for _, e in short)
+        warnings.warn(
+            f"force_readout='control_volume': the SDF template of "
+            f"{len(short)} of {len(shapes)} bodies (first: body "
+            f"{short[0][0]}) stops at phi = {worst / h:.2f} h, short of the "
+            f"contour band phi = d + eps = {need / h:.2f} h; their contour "
+            "does not close and their loads are wrong.  Rebuild the mesh SDF "
+            "tables (BodyMesh now extends them to 3*eps + h), lower "
+            "solver.force_cv_offset_cells, or use force_readout='surface'.",
+            RuntimeWarning, stacklevel=3)
+
+
+def _cv_buffer(self, attr, B, ncomp):
+    """Persistent zeroed float64 ``(B, ncomp)`` accumulator."""
+    out = getattr(self, attr, None)
+    if out is None or out.shape != (B, ncomp):
+        out = torch.zeros((B, ncomp), dtype=torch.float64, device=self.device)
+        setattr(self, attr, out)
+    else:
+        out.zero_()
+    return out
+
+
+def _cv_rho_field(self):
+    """Uniform fluid density for the momentum terms, a 1-element tensor.  A
+    variable-density solver passes its face densities as well
+    (:func:`_cv_rho_face`); the kernel then reads those instead."""
+    buf = getattr(self, '_cv_rho_scalar', None)
+    if buf is None:
+        buf = torch.empty((1,), device=self.device, dtype=self.dtype)
+        # constant for the run: fill once (float(gpu_tensor) is a device sync)
+        buf.fill_(self._cached_float('rho', self.rho))
+        self._cv_rho_scalar = buf
+    return buf
+
+
+def _cv_rho_face(self):
+    """The projection's face densities ``(D, *grid)`` in the velocity layout,
+    for the weight, momentum and flux terms of a variable-density solver
+    (``TwoPhaseSolver._force_density_face``), or ``None`` (uniform density).
+
+    The face density, not the cell density: under the uniform ``dt*g`` body
+    force the discrete pressure balances ``rho_f g`` face by face, and only the
+    face density weighs the fluid inside the contour consistently with it
+    (``csrc/common/cv_forces.h``, "Density")."""
+    fn = getattr(self, '_force_density_face', None)
+    rf = fn() if fn is not None else None
+    if rf is None:
+        return None
+    return rf.to(self.dtype).contiguous()
+
+
+def _cv_gravity(self, D):
+    """Gravity for the ring-weight term.  Non-zero only under the legacy
+    uniform ``dt*g`` body force (variable density), where the pressure carries
+    the hydrostatic head.  The well-balanced split leaves the dynamic pressure
+    only, read without gravity, as the legacy readout does."""
+    if getattr(self, 'use_gravity', False) and not getattr(self, '_wb_gravity', False):
+        return tuple(float(c) for c in self._gravity)
+    return (0.0,) * D
+
+
+def _cv_momentum_rate(self, iteration, m):
+    """Backward-difference rate of the momentum group ``m`` (float64 ``(B, k)``).
+
+    The history is keyed by iteration: a repeated call for the same iteration
+    (strong coupling restores the fluid state and calls again) differences
+    against the same previous step; a later iteration shifts the history; an
+    earlier one (a rewind) or the first call has no history and gives 0.
+    """
+    it = int(iteration)
+    st = self.__dict__.get('_cv_state')
+    if st is not None and st['m_cur'].shape != m.shape:
+        st = None
+    if st is None:
+        st = {'it_base': None, 'm_base': None}
+    elif it > st['it_cur']:
+        st['it_base'], st['m_base'] = st['it_cur'], st['m_cur']
+    elif it < st['it_cur']:
+        st['it_base'], st['m_base'] = None, None
+    st['it_cur'], st['m_cur'] = it, m.clone()
+    self._cv_state = st
+    if st['m_base'] is None:
+        return torch.zeros_like(m)
+    dt = self._cached_float('dt', self.dt)
+    return (m - st['m_base']) / (dt * float(it - st['it_base']))
+
+
+def reset_force_history(self):
+    """Forget the control-volume momentum history (e.g. after loading a new
+    state that is not the continuation of the last step)."""
+    self._cv_state = None
+
+
+# ======================================================================
 # Methods bound to FluidSolver (take ``self`` as first argument).
 # ======================================================================
 
@@ -246,12 +442,6 @@ def forces_method2(self, u, v, p, iteration):
     B = len(comp.bodies)
 
     sm, _stream_step = _require_stream_meta(self, comp, 2)
-
-    out2d = getattr(self, '_kernel_post_out_buf_2d', None)
-    _fresh_out = out2d is None or out2d.shape != (B, 6)
-    if _fresh_out:
-        out2d = torch.zeros((B, 6), dtype=torch.float64, device=self.device)
-        self._kernel_post_out_buf_2d = out2d
 
     if self.use_variable_viscosity:
         nu_rho_field = self._compute_nu_rho_for_forces(u, v)
@@ -287,7 +477,61 @@ def forces_method2(self, u, v, p, iteration):
     _force_dim = _stream_step.get('force_aabb_dim', _stream_step['aabb_dim'])
     _force_max_vol = _stream_step.get('force_max_vol', _stream_step['max_vol'])
 
-    if not _fresh_out:
+    if getattr(self, 'force_readout', 'surface') == 'control_volume':
+        _cv_check_reach(self, comp, sm, 2)
+        cv = _cv_buffer(self, '_kernel_cv_out_buf_2d', B, 9)
+        streaming_sdf_forces_cv_2d(
+            sm['F_flat'], sm['F_offsets'],
+            sm['body_shapes'], sm['body_meta'], _stream_step['kin'],
+            _stream_step['aabb_lo'], _force_dim,
+            _stream_step['gx'], _stream_step['gy'],
+            self._cached_float('h', self.h), _force_max_vol,
+            comp.sdf_val, interp_method,
+            u.contiguous(), v.contiguous(), p.contiguous(),
+            nu_rho_field, _cv_rho_field(self),
+            eps_body,
+            self._cached_float('off_p', self.eul_sample_offset_pressure),
+            self._cached_float('off_cv', self.force_cv_offset),
+            _cv_gravity(self, 2), self._cached_float('h2', self.h2),
+            cv, _fsm, _ph_tau,
+            getattr(comp, 'owner_cc', None),
+            rho_face=_cv_rho_face(self),
+        )
+        # P (x, y) and L (z) inside the contour, and their rate.
+        rate = _cv_momentum_rate(self, iteration, cv[:, 6:9])
+        Vc = _stream_step['kin'][:, 8:10].to(torch.float64)
+        f_tot = cv[:, 0:2] + cv[:, 3:5] - rate[:, 0:2]
+        m_tot = (cv[:, 2] + cv[:, 5] - rate[:, 2]
+                 - (Vc[:, 0] * cv[:, 7] - Vc[:, 1] * cv[:, 6]))
+        dt_ = u.dtype
+        f_p = cv[:, 0:2].to(dt_)
+        f_f = (f_tot - cv[:, 0:2]).to(dt_)
+        self.viscous_drag_record[:B, 0:2, iteration] = f_f
+        self.pressure_drag_record[:B, 0:2, iteration] = f_p
+        self.friction_force_lin_x = self.viscous_drag_record[:B, 0, iteration]
+        self.friction_force_lin_y = self.viscous_drag_record[:B, 1, iteration]
+        self.friction_force_ang_z = (m_tot - cv[:, 2]).to(dt_)
+        self.pressure_force_x = self.pressure_drag_record[:B, 0, iteration]
+        self.pressure_force_y = self.pressure_drag_record[:B, 1, iteration]
+        self.pressure_force_ang_z = cv[:, 2].to(dt_)
+        # The parts, for diagnostics (float64): wall pressure, contour terms,
+        # momentum and its rate, each (B, 3) as [x, y, moment z].
+        parts = cv.clone()
+        self.force_cv_parts = {
+            'wall_pressure': parts[:, 0:3], 'contour': parts[:, 3:6],
+            'momentum': parts[:, 6:9], 'momentum_rate': rate,
+        }
+        self.xstress_tensor = None
+        self.ystress_tensor = None
+        self.pforce_x = None
+        self.pforce_y = None
+        return
+
+    out2d = getattr(self, '_kernel_post_out_buf_2d', None)
+    if out2d is None or out2d.shape != (B, 6):
+        out2d = torch.zeros((B, 6), dtype=torch.float64, device=self.device)
+        self._kernel_post_out_buf_2d = out2d
+    else:
         out2d.zero_()
     streaming_sdf_forces_post_2d(
         sm['F_flat'], sm['F_offsets'],
@@ -361,11 +605,6 @@ def forces_method2_3d(self, u, v, w, p, iteration):
     # ============================================================
     _stream_static, _stream_step = _require_stream_meta(self, comp, 3)
     B = len(comp.bodies)
-    out = getattr(self, '_kernel_post_out_buf_3d', None)
-    _fresh_out = out is None or out.shape != (B, 12)
-    if _fresh_out:
-        out = torch.zeros((B, 12), dtype=torch.float64, device=self.device)
-        self._kernel_post_out_buf_3d = out
 
     if self.use_variable_viscosity:
         nu_rho_field = self._compute_nu_rho_for_forces(u, v, w)
@@ -397,8 +636,84 @@ def forces_method2_3d(self, u, v, w, p, iteration):
     _force_dim = _stream_step.get('force_aabb_dim', _stream_step['aabb_dim'])
     _force_max_vol = _stream_step.get('force_max_vol', _stream_step['max_vol'])
 
-    if not _fresh_out:
-        out.zero_()
+    if getattr(self, 'force_readout', 'surface') == 'control_volume':
+        _cv_check_reach(self, comp, _stream_static, 3)
+        cv = _cv_buffer(self, '_kernel_cv_out_buf_3d', B, 18)
+        streaming_sdf_forces_cv_3d(
+            _stream_static['F_flat'], _stream_static['F_offsets'],
+            _stream_static['body_shapes'], _stream_static['body_meta'],
+            _stream_step['kin'], _stream_step['aabb_lo'], _force_dim,
+            _stream_step['gx'], _stream_step['gy'], _stream_step['gz'],
+            self._cached_float('h', self.h), _force_max_vol,
+            comp.sdf_val, int(getattr(self, '_sdf_interp_method', 0)),
+            u.contiguous(), v.contiguous(), w.contiguous(), p.contiguous(),
+            nu_rho_field, _cv_rho_field(self),
+            eps_body,
+            self._cached_float('off_p', self.eul_sample_offset_pressure),
+            self._cached_float('off_cv', self.force_cv_offset),
+            _cv_gravity(self, 3), self._cached_float('h3', self.h3),
+            cv, _fsm, _ph_tau,
+            getattr(comp, 'owner_cc', None),
+            rho_face=_cv_rho_face(self),
+        )
+        # P and L inside the contour, and their rate.
+        rate = _cv_momentum_rate(self, iteration, cv[:, 12:18])
+        Vc = _stream_step['kin'][:, 15:18].to(torch.float64)
+        P = cv[:, 12:15]
+        f_tot = cv[:, 0:3] + cv[:, 6:9] - rate[:, 0:3]
+        m_tot = (cv[:, 3:6] + cv[:, 9:12] - rate[:, 3:6]
+                 - torch.linalg.cross(Vc, P, dim=1))
+        dt_ = u.dtype
+        self.viscous_drag_record[:B, :, iteration] = (f_tot - cv[:, 0:3]).to(dt_)
+        self.viscous_torque_record[:B, :, iteration] = (m_tot - cv[:, 3:6]).to(dt_)
+        self.pressure_drag_record[:B, :, iteration] = cv[:, 0:3].to(dt_)
+        self.pressure_torque_record[:B, :, iteration] = cv[:, 3:6].to(dt_)
+        parts = cv.clone()
+        # The parts, for diagnostics (float64): [force 3 | moment 3] each.
+        self.force_cv_parts = {
+            'wall_pressure': parts[:, 0:6], 'contour': parts[:, 6:12],
+            'momentum': parts[:, 12:18], 'momentum_rate': rate,
+        }
+    else:
+        out = getattr(self, '_kernel_post_out_buf_3d', None)
+        if out is None or out.shape != (B, 12):
+            out = torch.zeros((B, 12), dtype=torch.float64, device=self.device)
+            self._kernel_post_out_buf_3d = out
+        else:
+            out.zero_()
+        _legacy_readout_3d(self, comp, _stream_static, _stream_step, _force_dim,
+                           _force_max_vol, u, v, w, p, nu_rho_field, eps_body,
+                           _fsm, _ph_tau, out)
+        out_s = out if out.dtype == u.dtype else out.to(u.dtype)
+        self.viscous_drag_record[:B, :, iteration]    = out_s[:, 0:3]
+        self.viscous_torque_record[:B, :, iteration]  = out_s[:, 3:6]
+        self.pressure_drag_record[:B, :, iteration]   = out_s[:, 6:9]
+        self.pressure_torque_record[:B, :, iteration] = out_s[:, 9:12]
+    self.friction_force_lin_x = self.viscous_drag_record[:B, 0, iteration]
+    self.friction_force_lin_y = self.viscous_drag_record[:B, 1, iteration]
+    self.friction_force_lin_z = self.viscous_drag_record[:B, 2, iteration]
+    self.friction_force_ang_x = self.viscous_torque_record[:B, 0, iteration]
+    self.friction_force_ang_y = self.viscous_torque_record[:B, 1, iteration]
+    self.friction_force_ang_z = self.viscous_torque_record[:B, 2, iteration]
+    self.pressure_force_x     = self.pressure_drag_record[:B, 0, iteration]
+    self.pressure_force_y     = self.pressure_drag_record[:B, 1, iteration]
+    self.pressure_force_z     = self.pressure_drag_record[:B, 2, iteration]
+    self.pressure_force_ang_x = self.pressure_torque_record[:B, 0, iteration]
+    self.pressure_force_ang_y = self.pressure_torque_record[:B, 1, iteration]
+    self.pressure_force_ang_z = self.pressure_torque_record[:B, 2, iteration]
+    self.xstress_tensor = None
+    self.ystress_tensor = None
+    self.zstress_tensor = None
+    self.pforce_x = None
+    self.pforce_y = None
+    self.pforce_z = None
+    return
+
+
+def _legacy_readout_3d(self, comp, _stream_static, _stream_step, _force_dim,
+                       _force_max_vol, u, v, w, p, nu_rho_field, eps_body,
+                       _fsm, _ph_tau, out):
+    """The legacy (``force_readout: "surface"``) 3-D readout into ``out``."""
     streaming_sdf_forces_post_3d(
         _stream_static['F_flat'], _stream_static['F_offsets'],
         _stream_static['body_shapes'], _stream_static['body_meta'],
@@ -420,30 +735,6 @@ def forces_method2_3d(self, u, v, w, p, iteration):
         # recomputing the argmin per (body, cell).
         getattr(comp, 'owner_cc', None),
     )
-    out_s = out if out.dtype == u.dtype else out.to(u.dtype)
-    self.viscous_drag_record[:B, :, iteration]    = out_s[:, 0:3]
-    self.viscous_torque_record[:B, :, iteration]  = out_s[:, 3:6]
-    self.pressure_drag_record[:B, :, iteration]   = out_s[:, 6:9]
-    self.pressure_torque_record[:B, :, iteration] = out_s[:, 9:12]
-    self.friction_force_lin_x = self.viscous_drag_record[:B, 0, iteration]
-    self.friction_force_lin_y = self.viscous_drag_record[:B, 1, iteration]
-    self.friction_force_lin_z = self.viscous_drag_record[:B, 2, iteration]
-    self.friction_force_ang_x = self.viscous_torque_record[:B, 0, iteration]
-    self.friction_force_ang_y = self.viscous_torque_record[:B, 1, iteration]
-    self.friction_force_ang_z = self.viscous_torque_record[:B, 2, iteration]
-    self.pressure_force_x     = self.pressure_drag_record[:B, 0, iteration]
-    self.pressure_force_y     = self.pressure_drag_record[:B, 1, iteration]
-    self.pressure_force_z     = self.pressure_drag_record[:B, 2, iteration]
-    self.pressure_force_ang_x = self.pressure_torque_record[:B, 0, iteration]
-    self.pressure_force_ang_y = self.pressure_torque_record[:B, 1, iteration]
-    self.pressure_force_ang_z = self.pressure_torque_record[:B, 2, iteration]
-    self.xstress_tensor = None
-    self.ystress_tensor = None
-    self.zstress_tensor = None
-    self.pforce_x = None
-    self.pforce_y = None
-    self.pforce_z = None
-    return
 
 
 # ======================================================================

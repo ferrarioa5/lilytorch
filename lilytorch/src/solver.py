@@ -442,7 +442,7 @@ class FluidSolver(PlottingMixin):
         # two channels are contaminated differently inside the BDIM band, and
         # the two readouts have historically disagreed about where to sample:
         #
-        #   eulerian:   p at phi=0,   sigma at phi=eps   (Maertens & Weymouth)
+        #   eulerian:   p at phi=0,   sigma at phi=eps   (lilytorch's own convention)
         #   lagrangian: both at phi=lagrangian_sample_offset
         #
         # so any cross-method comparison confounded "which readout" with
@@ -473,6 +473,108 @@ class FluidSolver(PlottingMixin):
             _f = float(_off_f_cells) * _h_f
             self.eul_sample_offset_friction  = _f
             self.lagr_sample_offset_friction = _f
+
+        # ---- eulerian readout formulation --------------------------------
+        #   "control_volume" (default) — momentum balance on the region inside
+        #       the contour phi = d moving with the body: pressure, viscous
+        #       stress and momentum flux on the contour, minus the rate of the
+        #       fluid momentum inside it (csrc/common/cv_forces.h).  Matches a
+        #       box momentum balance to <= 0.5 % at 64 cells/D on a fixed,
+        #       an oscillating and a rotating cylinder, where "surface" is 3-27 %
+        #       low (lilytorch_ansys/results/readout_methods).  The pressure
+        #       record stays the wall pressure (phi = off_pres); the friction
+        #       record carries the rest.
+        #   "surface" — the legacy readout: pressure on phi = off_pres, viscous
+        #       stress on phi = off_friction, no momentum terms.
+        # ``force_cv_offset_cells`` sets d in cells (default 2*eps: the
+        # contour's smoothing band then just clears the BDIM band).
+        #
+        # Using the control-volume readout:
+        #   * dP/dt is a backward difference between readout calls, keyed by
+        #     the iteration: 0 on the first call and after a rewind.  Call
+        #     ``reset_force_history()`` after loading a state that does not
+        #     continue the last step.
+        #   * Where the regions of several bodies overlap, the per-body split
+        #     follows the legacy partition of unity (the total is exact).
+        #   * With zero_pressure_inside the total is right (the contour
+        #     pressure never sees the interior) but the pressure/friction
+        #     split is not.
+        #   * The body SDF must reach d + eps (+ h): BodyMesh tables do
+        #     (3*eps + h); a short template warns once (forces._cv_check_reach).
+        #   * TwoPhaseSolver defaults to it too (face densities, see
+        #     TwoPhaseSolver.__init__), except with rho_solid.
+        #   * It reads a momentum balance, so a static analytic field that is
+        #     not a flow solution (the force_benchmarks oracles) is read on the
+        #     contour, not the body; those use "surface".
+        _fr_raw = solver.get("force_readout", "control_volume")
+        if _fr_raw not in ("control_volume", "surface"):
+            raise ValueError(
+                f"solver.force_readout must be one of "
+                f"('control_volume', 'surface'), got {_fr_raw!r}."
+            )
+        self.force_readout = _fr_raw
+        _cv_cells = solver.get("force_cv_offset_cells", None)
+        self.force_cv_offset = (2.0 * float(self.eps) if _cv_cells is None
+                                else float(_cv_cells) * _h_f)
+        if self.force_readout == "control_volume":
+            if self.force_cv_offset < max(self.eul_sample_offset_pressure, 0.0):
+                raise ValueError(
+                    "solver.force_cv_offset_cells must put the control-volume "
+                    "contour outside the pressure contour "
+                    f"(d = {self.force_cv_offset:g} < sample_offset_pressure = "
+                    f"{self.eul_sample_offset_pressure:g})."
+                )
+            if self.force_cv_offset < 2.0 * float(self.eps) - 1e-12 * _h_f:
+                warnings.warn(
+                    f"force_cv_offset ({self.force_cv_offset / _h_f:g} cells) is "
+                    f"below 2*eps ({2.0 * float(self.eps) / _h_f:g} cells): the "
+                    "contour's smoothing band overlaps the BDIM band, where the "
+                    "velocity gradient is not the fluid's.", stacklevel=2)
+
+        # ---- time integration --------------------------------------------
+        #   "euler" (default) — one forward-Euler stage per step:
+        #       advect-diffuse, BDIM, project.
+        #   "heun" — predictor-corrector, as WaterLily's mom_step!: the Euler
+        #       stage gives a projected u1; the corrector adds the increment
+        #       dt*RHS(u1) to u^n, applies the BDIM again, averages with u1
+        #       and projects with half the Poisson coefficient.  Two
+        #       advection-diffusion, BDIM and Poisson solves per step and
+        #       three more velocity-size buffers (1.6 times an Euler step,
+        #       body update and force readout included, on the 512x256x64
+        #       zebrafish).  Both stages use the body geometry and velocity
+        #       published for the step.
+        #
+        # What it cannot remove: with bdim_mu0_projection = False the
+        # projection changes the velocity inside the body by dt*grad(p)/rho,
+        # and both stages leave that same O(dt) slip at the wall.  On a thin
+        # fin that leak, not the truncation error of the time stepping, is the
+        # time error: Heun does not improve the zebrafish's thrust.
+        _ti_raw = str(solver.get("time_integration", None) or "euler").lower()
+        if _ti_raw not in ("euler", "heun"):
+            raise ValueError(
+                f"solver.time_integration must be one of ('euler', 'heun'), "
+                f"got {_ti_raw!r}."
+            )
+        self.time_integration = _ti_raw
+        if _ti_raw == "heun":
+            if solver.get("two_phase") is not None:
+                raise ValueError(
+                    "solver.time_integration='heun' is single-phase only: the "
+                    "two-phase step advects the interface once per step, with "
+                    "face densities the second stage does not have.")
+            if solver.get("convection_method") in ("semi-lagrangian", "implicit"):
+                raise ValueError(
+                    "solver.time_integration='heun' needs a flux convection "
+                    "scheme: a semi-Lagrangian step already contains the "
+                    "second-order time terms and two stages count them twice.")
+            if solver.get("poisson_method", "multigrid") == "fft":
+                warnings.warn(
+                    "solver.time_integration='heun' with poisson_method='fft': "
+                    "the FFT projection leaves some divergence behind, and the "
+                    "corrector's projection puts it into the pressure a second "
+                    "time (6-21 % of the pressure after 20 steps in coarse 2-D "
+                    "tests; the velocity moves by 0.4 % at most).  Use "
+                    "'multigrid' when the forces matter.", stacklevel=2)
 
         self.zero_pressure_inside = solver.get("zero_pressure_inside", False)
 
@@ -1068,6 +1170,10 @@ class FluidSolver(PlottingMixin):
     # --- moved to lilytorch/src/forces.py (item #8) ---
     forces_method2 = forces.forces_method2
     forces_method2_3d = forces.forces_method2_3d
+    # Forget the control-volume readout's momentum history (its dP/dt is a
+    # backward difference over steps); call after loading a state that does
+    # not continue the last step.
+    reset_force_history = forces.reset_force_history
     # Lagrangian (surface-integral) force methods — phase 2 of force_method
     # rework.  See ``forces.forces_lagrangian_2d`` / ``forces_lagrangian_3d``.
     forces_lagrangian_2d = forces.forces_lagrangian_2d
@@ -1911,6 +2017,96 @@ class FluidSolver(PlottingMixin):
         torch.add(float(self.nu), nu_extra, out=self._nu_eff_graph)
         return self._nu_eff_graph
 
+    # ── Stages of the fused step ──────────────────────────────────────────
+    def _stage_vels(self):
+        """The persistent velocity buffers a stage works on."""
+        return ((self.u0, self.v0) if self.ndim == 2
+                else (self.u0, self.v0, self.w0))
+
+    def _project_stage(self, p, body_div_corr, weight=1.0):
+        """Project ``self.u0/v0/(w0)`` with the step's Poisson coefficients
+        scaled by ``weight`` (1 = Euler step or Heun predictor, 0.5 = Heun
+        corrector).  Returns ``(*vels, p)``.
+
+        ``body_div_corr`` is a target divergence, not a flux, so it does not
+        scale.  The coefficient buffers are scaled in place and restored:
+        ``bdim_apply`` only refreshes the dirty rect, so a lasting change would
+        survive outside it.  Powers of two are exact in floating point.
+        """
+        vels = self._stage_vels()
+        kw = {'ch': self._ch_persist, 'cv': self._cv_persist,
+              'ch_cc': getattr(self, '_ch_cc_persist', None),
+              'body_div_corr': body_div_corr}
+        if self.ndim == 3:
+            kw['cw'] = self._cw_persist
+            kw['w_vel'] = vels[2]
+        if weight == 1.0:
+            return self.project(vels[0], vels[1], p, **kw)
+        coeffs = [kw[k] for k in ('ch', 'cv', 'cw', 'ch_cc')
+                  if kw.get(k) is not None]
+        warm = self.poisson_warm_start
+        for c in coeffs:
+            c.mul_(weight)
+        try:
+            # ``p`` is the predictor pressure of the same step, already close
+            # to the answer, whatever the step-to-step warm-start setting.
+            self.poisson_warm_start = True
+            return self.project(vels[0], vels[1], p, w=weight, **kw)
+        finally:
+            self.poisson_warm_start = warm
+            for c in coeffs:
+                c.mul_(1.0 / weight)
+
+    def _heun_save(self, *vels):
+        """Copy u^n into persistent buffers: the predictor's BDIM writes into
+        ``self.u0/v0/(w0)``, which alias the step's input."""
+        buf = getattr(self, '_heun_un', None)
+        if (buf is None or len(buf) != len(vels)
+                or any(b.shape != q.shape or b.dtype != q.dtype
+                       or b.device != q.device for b, q in zip(buf, vels))):
+            buf = self._heun_un = tuple(torch.empty_like(q) for q in vels)
+        for b, q in zip(buf, vels):
+            b.copy_(q)
+        return buf
+
+    def _heun_corrector(self, un, p, bdim, stage, key, device_str, use_graph,
+                        body_div_corr):
+        """Project the predictor, then the Heun corrector up to its projection.
+
+        On entry ``self.u0/v0/(w0)`` hold the predictor u' (BDIM applied, not
+        projected) and ``un`` holds u^n (see :meth:`_heun_save`; overwritten
+        here).  On exit they hold
+
+            0.5 * (u1 + BDIM(u^n + dt * RHS(u1))),   u1 = project(u'),
+
+        to be projected with half the Poisson coefficient.  ``bdim(primes,
+        outs)`` launches ``bdim_apply`` with this step's body fields.  Returns
+        the predictor pressure, the initial guess of the corrector's solve.
+        """
+        vels = self._stage_vels()
+        p1 = self._project_stage(p, body_div_corr)[-1]
+        self.adv_diff_solver.set_BCs(*vels)
+        nu_eff = self._momentum_viscosity(*vels)
+
+        def _run_corr():
+            # The advection solve returns u1 + dt*RHS(u1) in its own buffers.
+            primes = self._advect_momentum(*vels, nu_eff=nu_eff)
+            for q, qn, q1 in zip(primes, un, vels):
+                q.sub_(q1).add_(qn)
+            bdim(primes, un)
+            for q1, q2 in zip(vels, un):
+                q1.add_(q2).mul_(0.5)
+            self.adv_diff_solver.set_BCs(*vels)
+
+        if getattr(self, '_heun_graph', None) is None:
+            self._heun_graph = NativeWholeStepGraphRunner(
+                use_cuda_graph=use_graph)
+        else:
+            self._heun_graph._use_cuda_graph = use_graph
+        self._heun_graph.run(
+            key + tuple(q.data_ptr() for q in un), device_str, _run_corr, stage)
+        return p1
+
     # ── Fused BDIM step (2-D): native bdim_apply ──────────────────────────
     def _fluid_step_fused_2d(self, u, v, p, timestep):
         """2-D fused fluid step: a single native kernel (``bdim_apply_2d``)
@@ -1974,13 +2170,12 @@ class FluidSolver(PlottingMixin):
         # ── Core pre-projection operations (always the same) ─────
         # advection + diffusion + BDIM forcing + set_BCs — all native.
         # The runner dispatches to either graph replay or eager launch.
-        def _run_preproj():
-            primes_loc = self._advect_momentum(u, v, nu_eff=_nu_eff)
+        def _bdim(primes, outs):
             bdim_apply_2d(
-                primes_loc[0], primes_loc[1],
+                primes[0], primes[1],
                 sdf_u, sdf_v,
                 bU, bV,
-                self.u0, self.v0,
+                outs[0], outs[1],
                 self._ch_persist, self._cv_persist,
                 self._cached_float('eps', self.eps),
                 self._cached_float('rho', self.rho),
@@ -1996,6 +2191,10 @@ class FluidSolver(PlottingMixin):
                 inv_dy=1.0 / self._cached_float('dy', self.dy),
                 rect_dev=self._bdim_rect_dev,
             )
+
+        def _run_preproj():
+            primes_loc = self._advect_momentum(u, v, nu_eff=_nu_eff)
+            _bdim(primes_loc, (self.u0, self.v0))
             self.adv_diff_solver.set_BCs(self.u0, self.v0)
 
         # ── Staging: copy the per-step dirty rect into the persistent
@@ -2025,10 +2224,19 @@ class FluidSolver(PlottingMixin):
             self._cached_float('dt', timestep), str(u.dtype),
         )
         device_str = f"cuda:{u.device.index}" if u.is_cuda else "cpu"
+        heun = self.time_integration == "heun"
+        _un = self._heun_save(u, v) if heun else None
         runner.run(key, device_str, _run_preproj, stage)
 
         # 5b. MW body-divergence RHS correction — now written in-kernel.
         _body_div_corr = self._mw_div_corr_persist if mw_on else None
+
+        # 5c. Heun: project the predictor and run the corrector up to its own
+        #     projection, which is then the one below with half the weight.
+        if heun:
+            p = self._heun_corrector(
+                _un, p, _bdim, stage, key, device_str, use_graph,
+                _body_div_corr)
 
         # 6. Release per-step scratch fields before the pressure projection
         #    (streaming eager path — mirrors the former temporary free).
@@ -2038,12 +2246,7 @@ class FluidSolver(PlottingMixin):
             comp.body_u = comp.body_v = None
 
         # 8. Pressure projection.
-        out = self.project(
-            self.u0, self.v0, p,
-            ch=self._ch_persist, cv=self._cv_persist,
-            ch_cc=getattr(self, '_ch_cc_persist', None),
-            body_div_corr=_body_div_corr,
-        )
+        out = self._project_stage(p, _body_div_corr, 0.5 if heun else 1.0)
         vels_out = out[:-1]
         p_out    = out[-1]
 
@@ -2113,14 +2316,12 @@ class FluidSolver(PlottingMixin):
         # ── Core pre-projection operations (always the same) ─────
         # advection + diffusion + BDIM forcing + set_BCs — all native.
         # The runner dispatches to either graph replay or eager launch.
-        def _run_preproj():
-            primes_loc = self._advect_momentum(
-                u, v, w_vel, nu_eff=_nu_eff)
+        def _bdim(primes, outs):
             bdim_apply_3d(
-                primes_loc[0], primes_loc[1], primes_loc[2],
+                primes[0], primes[1], primes[2],
                 sdf_u, sdf_v, sdf_w,
                 bU, bV, bW,
-                self.u0, self.v0, self.w0,
+                outs[0], outs[1], outs[2],
                 self._ch_persist, self._cv_persist, self._cw_persist,
                 self._cached_float('eps', self.eps),
                 self._cached_float('rho', self.rho),
@@ -2137,6 +2338,11 @@ class FluidSolver(PlottingMixin):
                 inv_dz=1.0 / self._cached_float('dz', self.dz),
                 rect_dev=self._bdim_rect_dev,
             )
+
+        def _run_preproj():
+            primes_loc = self._advect_momentum(
+                u, v, w_vel, nu_eff=_nu_eff)
+            _bdim(primes_loc, (self.u0, self.v0, self.w0))
             self.adv_diff_solver.set_BCs(self.u0, self.v0, self.w0)
 
         # ── Staging: copy the per-step dirty rect into the persistent
@@ -2169,10 +2375,19 @@ class FluidSolver(PlottingMixin):
             self._cached_float('dt', timestep), str(u.dtype),
         )
         device_str = f"cuda:{u.device.index}" if u.is_cuda else "cpu"
+        heun = self.time_integration == "heun"
+        _un = self._heun_save(u, v, w_vel) if heun else None
         runner.run(key, device_str, _run_preproj, stage)
 
         # 5b. MW body-divergence RHS correction — now written in-kernel.
         _body_div_corr = self._mw_div_corr_persist if mw_on else None
+
+        # 5c. Heun: project the predictor and run the corrector up to its own
+        #     projection, which is then the one below with half the weight.
+        if heun:
+            p = self._heun_corrector(
+                _un, p, _bdim, stage, key, device_str, use_graph,
+                _body_div_corr)
 
         # 6. Release per-step scratch fields before the pressure projection
         #    (streaming eager path — mirrors the former temporary free).
@@ -2183,13 +2398,7 @@ class FluidSolver(PlottingMixin):
 
         # 8. Pressure projection (set_BCs already done inside the graph/eager
         #    branch above; no separate step 7 needed).
-        out = self.project(
-            self.u0, self.v0, p,
-            ch=self._ch_persist, cv=self._cv_persist, cw=self._cw_persist,
-            ch_cc=getattr(self, '_ch_cc_persist', None),
-            w_vel=self.w0,
-            body_div_corr=_body_div_corr,
-        )
+        out = self._project_stage(p, _body_div_corr, 0.5 if heun else 1.0)
         vels_out = out[:-1]
         p_out    = out[-1]
 

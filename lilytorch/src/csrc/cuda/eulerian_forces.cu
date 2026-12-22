@@ -19,6 +19,7 @@
 
 #include "../common/bc_ops.h"
 #include "../common/interp.h"
+#include "../common/cv_forces.h"
 
 namespace lilytorch_kernels {
 
@@ -947,9 +948,222 @@ void streaming_sdf_forces_post_3d_cuda(
 }
 
 
+// =====================================================================
+//  Control-volume readout (streaming_sdf_forces_cv_{2,3}d).  The per-cell
+//  arithmetic lives in common/cv_forces.h, shared with the CPU twins; see
+//  there for the formulation.  Launch geometry is the legacy readout's:
+//  dim3(nblocks, B), one thread per (body, cell of its force AABB), a cub
+//  block reduction per output channel, then one atomicAdd per block.
+//  Blocks in which no thread can contribute (deep interior, far field, the
+//  tail of a body smaller than max_vol) leave before the reductions.
+// =====================================================================
+template <typename scalar_t, int BLOCK_SIZE, bool BODY_NORMAL>
+__global__ void forces_cv_2d_kernel(const cvf::Args2d<scalar_t> A, const double cell_vol,
+                                    double* __restrict__ out)
+{
+    const int b = blockIdx.y;
+    const int local = blockIdx.x * blockDim.x + threadIdx.x;
+    const int Ai = (int)A.aabb_dim[b*2 + 0], Aj = (int)A.aabb_dim[b*2 + 1];
+    double acc[cvf::kOut2d];
+#pragma unroll
+    for (int c = 0; c < cvf::kOut2d; ++c) acc[c] = 0.0;
+    int active = 0;
+    if (local < Ai * Aj) {
+        const int di = local / Aj, dj = local - di * Aj;
+        active = cvf::cell_2d<scalar_t, BODY_NORMAL>(
+            A, b, (int)A.aabb_lo[b*2 + 0] + di, (int)A.aabb_lo[b*2 + 1] + dj, acc) ? 1 : 0;
+    }
+    if (!__syncthreads_or(active)) return;
+    using BlockReduceD = cub::BlockReduce<double, BLOCK_SIZE>;
+    __shared__ typename BlockReduceD::TempStorage tmp;
+#pragma unroll
+    for (int c = 0; c < cvf::kOut2d; ++c) {
+        const double s = BlockReduceD(tmp).Sum(acc[c]);
+        if (threadIdx.x == 0) atomicAdd(&out[b*cvf::kOut2d + c], s * cell_vol);
+        __syncthreads();
+    }
+}
+
+template <typename scalar_t, int BLOCK_SIZE, bool BODY_NORMAL>
+__global__ void forces_cv_3d_kernel(const cvf::Args3d<scalar_t> A, const double cell_vol,
+                                    double* __restrict__ out)
+{
+    const int b = blockIdx.y;
+    const int local = blockIdx.x * blockDim.x + threadIdx.x;
+    const int Ai = (int)A.aabb_dim[b*3 + 0], Aj = (int)A.aabb_dim[b*3 + 1], Ak = (int)A.aabb_dim[b*3 + 2];
+    double acc[cvf::kOut3d];
+#pragma unroll
+    for (int c = 0; c < cvf::kOut3d; ++c) acc[c] = 0.0;
+    int active = 0;
+    if (local < Ai * Aj * Ak) {
+        const int di = local / (Aj * Ak);
+        const int rem = local - di * (Aj * Ak);
+        const int dj = rem / Ak, dk = rem - dj * Ak;
+        active = cvf::cell_3d<scalar_t, BODY_NORMAL>(
+            A, b, (int)A.aabb_lo[b*3 + 0] + di, (int)A.aabb_lo[b*3 + 1] + dj,
+            (int)A.aabb_lo[b*3 + 2] + dk, acc) ? 1 : 0;
+    }
+    if (!__syncthreads_or(active)) return;
+    using BlockReduceD = cub::BlockReduce<double, BLOCK_SIZE>;
+    __shared__ typename BlockReduceD::TempStorage tmp;
+#pragma unroll
+    for (int c = 0; c < cvf::kOut3d; ++c) {
+        const double s = BlockReduceD(tmp).Sum(acc[c]);
+        if (threadIdx.x == 0) atomicAdd(&out[b*cvf::kOut3d + c], s * cell_vol);
+        __syncthreads();
+    }
+}
+
+void streaming_sdf_forces_cv_2d_cuda(
+    const at::Tensor& F_flat, const at::Tensor& F_offsets,
+    const at::Tensor& body_shapes, const at::Tensor& body_meta, const at::Tensor& kin,
+    const at::Tensor& aabb_lo, const at::Tensor& aabb_dim,
+    const at::Tensor& gx, const at::Tensor& gy,
+    const double h_grid, const int64_t max_vol_per_body,
+    const at::Tensor& sdf_cc, const int64_t interp_method,
+    const at::Tensor& u, const at::Tensor& v, const at::Tensor& p,
+    const at::Tensor& nu_rho_field, const at::Tensor& rho_field, const at::Tensor& rho_face,
+    const double eps_body, const double sample_offset_pressure, const double cv_offset,
+    const double gravity_x, const double gravity_y, const double cell_vol,
+    const int64_t force_submethod, const double ph_tau,
+    const at::Tensor& owner_cc, at::Tensor out)
+{
+    const int B = (int)aabb_dim.size(0);
+    if (B <= 0 || max_vol_per_body <= 0) return;
+    TORCH_CHECK(out.scalar_type() == at::kDouble && out.size(1) == cvf::kOut2d,
+                "streaming_sdf_forces_cv_2d: out must be float64 (B, 9)");
+    TORCH_CHECK(rho_field.scalar_type() == F_flat.scalar_type()
+                && nu_rho_field.scalar_type() == F_flat.scalar_type(),
+                "streaming_sdf_forces_cv_2d: rho/nu_rho fields must match the solver dtype");
+    // rho_face: a placeholder (numel <= 1) or the 2 face-density grids.
+    const bool has_rho_face = rho_face.numel() > 1;
+    TORCH_CHECK(!has_rho_face || (rho_face.scalar_type() == F_flat.scalar_type()
+                                  && rho_face.numel() == 2 * sdf_cc.numel()
+                                  && rho_face.is_contiguous() && rho_face.is_cuda()),
+                "streaming_sdf_forces_cv_2d: rho_face must be a contiguous (2, *grid) tensor of the solver dtype");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int32_t* owner_ptr = (owner_cc.numel() > 1) ? owner_cc.data_ptr<int32_t>() : nullptr;
+    const int bs0 = (max_vol_per_body <= 128) ? 32 : (max_vol_per_body <= 4096) ? 128 : 256;
+    const int nb0 = (int)((max_vol_per_body + bs0 - 1) / bs0);
+    const bool body_normal = (force_submethod == 2);
+    AT_DISPATCH_FLOATING_TYPES(F_flat.scalar_type(), "streaming_sdf_forces_cv_2d_cuda", [&] {
+        cvf::Args2d<scalar_t> A;
+        A.F_flat = F_flat.data_ptr<scalar_t>(); A.F_offsets = F_offsets.data_ptr<int64_t>();
+        A.body_shapes = body_shapes.data_ptr<int64_t>(); A.body_meta = body_meta.data_ptr<scalar_t>();
+        A.kin = kin.data_ptr<scalar_t>();
+        A.aabb_lo = aabb_lo.data_ptr<int64_t>(); A.aabb_dim = aabb_dim.data_ptr<int64_t>();
+        A.gx = gx.data_ptr<scalar_t>(); A.gy = gy.data_ptr<scalar_t>();
+        A.sdf_cc = sdf_cc.data_ptr<scalar_t>(); A.owner_cc = owner_ptr;
+        A.u = u.data_ptr<scalar_t>(); A.v = v.data_ptr<scalar_t>(); A.p = p.data_ptr<scalar_t>();
+        A.nu_rho = nu_rho_field.data_ptr<scalar_t>(); A.rho = rho_field.data_ptr<scalar_t>();
+        A.rho_face = has_rho_face ? rho_face.data_ptr<scalar_t>() : nullptr;
+        A.nu_rho_size = nu_rho_field.numel(); A.rho_size = rho_field.numel();
+        A.Ngx = (int)gx.numel(); A.Ngy = (int)gy.numel(); A.B = B;
+        A.interp_method = (int)interp_method;
+        A.inv_h = (scalar_t)(1.0 / h_grid); A.inv_eps = (scalar_t)(1.0 / eps_body);
+        A.eps = (scalar_t)eps_body;
+        A.off_pres = (scalar_t)sample_offset_pressure; A.off_cv = (scalar_t)cv_offset;
+        A.blend_eps = (scalar_t)ph_tau;
+        A.cut_lo = (scalar_t)(std::min(sample_offset_pressure, 0.0) - eps_body - h_grid);
+        A.cut_m = (scalar_t)(-eps_body - h_grid);
+        A.grav_x = (scalar_t)gravity_x; A.grav_y = (scalar_t)gravity_y;
+        auto launch = [&](auto block_size_ic, auto bn_ic) {
+            constexpr int BS = decltype(block_size_ic)::value;
+            constexpr bool BN = decltype(bn_ic)::value;
+            forces_cv_2d_kernel<scalar_t, BS, BN>
+                <<<dim3(nb0, B, 1), dim3(BS, 1, 1), 0, stream>>>(A, cell_vol, out.data_ptr<double>());
+        };
+        auto pick_bn = [&](auto block_size_ic) {
+            if (body_normal) launch(block_size_ic, std::true_type{});
+            else             launch(block_size_ic, std::false_type{});
+        };
+        switch (bs0) {
+            case 32:  pick_bn(std::integral_constant<int, 32>{}); break;
+            case 128: pick_bn(std::integral_constant<int, 128>{}); break;
+            default:  pick_bn(std::integral_constant<int, 256>{}); break;
+        }
+    });
+}
+
+void streaming_sdf_forces_cv_3d_cuda(
+    const at::Tensor& F_flat, const at::Tensor& F_offsets,
+    const at::Tensor& body_shapes, const at::Tensor& body_meta, const at::Tensor& kin,
+    const at::Tensor& aabb_lo, const at::Tensor& aabb_dim,
+    const at::Tensor& gx, const at::Tensor& gy, const at::Tensor& gz,
+    const double h_grid, const int64_t max_vol_per_body,
+    const at::Tensor& sdf_cc, const int64_t interp_method,
+    const at::Tensor& u, const at::Tensor& v, const at::Tensor& w, const at::Tensor& p,
+    const at::Tensor& nu_rho_field, const at::Tensor& rho_field, const at::Tensor& rho_face,
+    const double eps_body, const double sample_offset_pressure, const double cv_offset,
+    const double gravity_x, const double gravity_y, const double gravity_z,
+    const double cell_vol,
+    const int64_t force_submethod, const double ph_tau,
+    const at::Tensor& owner_cc, at::Tensor out)
+{
+    const int B = (int)aabb_dim.size(0);
+    if (B <= 0 || max_vol_per_body <= 0) return;
+    TORCH_CHECK(out.scalar_type() == at::kDouble && out.size(1) == cvf::kOut3d,
+                "streaming_sdf_forces_cv_3d: out must be float64 (B, 18)");
+    TORCH_CHECK(rho_field.scalar_type() == F_flat.scalar_type()
+                && nu_rho_field.scalar_type() == F_flat.scalar_type(),
+                "streaming_sdf_forces_cv_3d: rho/nu_rho fields must match the solver dtype");
+    // rho_face: a placeholder (numel <= 1) or the 3 face-density grids.
+    const bool has_rho_face = rho_face.numel() > 1;
+    TORCH_CHECK(!has_rho_face || (rho_face.scalar_type() == F_flat.scalar_type()
+                                  && rho_face.numel() == 3 * sdf_cc.numel()
+                                  && rho_face.is_contiguous() && rho_face.is_cuda()),
+                "streaming_sdf_forces_cv_3d: rho_face must be a contiguous (3, *grid) tensor of the solver dtype");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int32_t* owner_ptr = (owner_cc.numel() > 1) ? owner_cc.data_ptr<int32_t>() : nullptr;
+    const int bs0 = (max_vol_per_body <= 128) ? 32 : (max_vol_per_body <= 4096) ? 128 : 256;
+    const int nb0 = (int)((max_vol_per_body + bs0 - 1) / bs0);
+    const bool body_normal = (force_submethod == 2);
+    AT_DISPATCH_FLOATING_TYPES(F_flat.scalar_type(), "streaming_sdf_forces_cv_3d_cuda", [&] {
+        cvf::Args3d<scalar_t> A;
+        A.F_flat = F_flat.data_ptr<scalar_t>(); A.F_offsets = F_offsets.data_ptr<int64_t>();
+        A.body_shapes = body_shapes.data_ptr<int64_t>(); A.body_meta = body_meta.data_ptr<scalar_t>();
+        A.kin = kin.data_ptr<scalar_t>();
+        A.aabb_lo = aabb_lo.data_ptr<int64_t>(); A.aabb_dim = aabb_dim.data_ptr<int64_t>();
+        A.gx = gx.data_ptr<scalar_t>(); A.gy = gy.data_ptr<scalar_t>(); A.gz = gz.data_ptr<scalar_t>();
+        A.sdf_cc = sdf_cc.data_ptr<scalar_t>(); A.owner_cc = owner_ptr;
+        A.u = u.data_ptr<scalar_t>(); A.v = v.data_ptr<scalar_t>(); A.w = w.data_ptr<scalar_t>();
+        A.p = p.data_ptr<scalar_t>();
+        A.nu_rho = nu_rho_field.data_ptr<scalar_t>(); A.rho = rho_field.data_ptr<scalar_t>();
+        A.rho_face = has_rho_face ? rho_face.data_ptr<scalar_t>() : nullptr;
+        A.nu_rho_size = nu_rho_field.numel(); A.rho_size = rho_field.numel();
+        A.Ngx = (int)gx.numel(); A.Ngy = (int)gy.numel(); A.Ngz = (int)gz.numel(); A.B = B;
+        A.interp_method = (int)interp_method;
+        A.inv_h = (scalar_t)(1.0 / h_grid); A.inv_eps = (scalar_t)(1.0 / eps_body);
+        A.eps = (scalar_t)eps_body;
+        A.off_pres = (scalar_t)sample_offset_pressure; A.off_cv = (scalar_t)cv_offset;
+        A.blend_eps = (scalar_t)ph_tau;
+        A.cut_lo = (scalar_t)(std::min(sample_offset_pressure, 0.0) - eps_body - h_grid);
+        A.cut_m = (scalar_t)(-eps_body - h_grid);
+        A.grav_x = (scalar_t)gravity_x; A.grav_y = (scalar_t)gravity_y; A.grav_z = (scalar_t)gravity_z;
+        auto launch = [&](auto block_size_ic, auto bn_ic) {
+            constexpr int BS = decltype(block_size_ic)::value;
+            constexpr bool BN = decltype(bn_ic)::value;
+            forces_cv_3d_kernel<scalar_t, BS, BN>
+                <<<dim3(nb0, B, 1), dim3(BS, 1, 1), 0, stream>>>(A, cell_vol, out.data_ptr<double>());
+        };
+        auto pick_bn = [&](auto block_size_ic) {
+            if (body_normal) launch(block_size_ic, std::true_type{});
+            else             launch(block_size_ic, std::false_type{});
+        };
+        switch (bs0) {
+            case 32:  pick_bn(std::integral_constant<int, 32>{}); break;
+            case 128: pick_bn(std::integral_constant<int, 128>{}); break;
+            default:  pick_bn(std::integral_constant<int, 256>{}); break;
+        }
+    });
+}
+
+
 TORCH_LIBRARY_IMPL(lilytorch_kernels, CUDA, m) {
     m.impl("streaming_sdf_forces_post_3d", &streaming_sdf_forces_post_3d_cuda);
     m.impl("streaming_sdf_forces_post_2d", &streaming_sdf_forces_post_2d_cuda);
+    m.impl("streaming_sdf_forces_cv_3d", &streaming_sdf_forces_cv_3d_cuda);
+    m.impl("streaming_sdf_forces_cv_2d", &streaming_sdf_forces_cv_2d_cuda);
 }
 
 }  // namespace lilytorch_kernels

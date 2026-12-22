@@ -182,6 +182,31 @@ class TwoPhaseSolver(FluidSolver):
         # two-phase Poisson.  Injected before the base __init__ reads the key,
         # so an explicit poisson_method in the config still wins.
         pars["solver"].setdefault("poisson_method", "mgcg")
+        # Two-phase force readout: the base default (control volume), except
+        # with rho_solid, which keeps the surface (legacy) readout.
+        #
+        # The CV weighs and carries the fluid in its contour with the
+        # projection's own face density (``_force_density_face``), so the
+        # static balance is the projection's: the half-submerged cylinder of
+        # validation/two_phase_2d/run_floating_cylinder.py reads 0.925 of
+        # Archimedes against the surface readout's 0.929 (the old cell-density
+        # weight read 0.877).  In motion the surface readouts are the ones
+        # that go wrong: the air-transparent body carries the air it entered
+        # with, the pressure inside it is that bubble's, and the band
+        # quadrature averages it in.  A submerged sphere at constant speed
+        # (g = 0, 16 cells/D, after 1.25 D of travel) reads lagrangian 32.9 /
+        # surface 29.0 / CV 35.2 N with water inside the body and
+        # 25.3 / 24.0 / 35.9 N with air inside; only the CV is unchanged.  On
+        # the 3-D drop sphere the CV is also unchanged across contour offsets
+        # 4-8h and with consistent_momentum transport.
+        #
+        # rho_solid gives the body interior its own density in the
+        # projection, which the CV's weight and momentum terms do not carry
+        # (``_force_density_face`` is the fluid's), so it keeps the surface
+        # readout.  An explicit force_readout always wins.
+        _tp = pars["solver"].get("two_phase") or {}
+        if _tp.get("rho_solid") is not None:
+            pars["solver"].setdefault("force_readout", "surface")
         super().__init__(pars, dtype=dtype, custom_update=custom_update,
                          compute_forces=compute_forces)
         solver = pars["solver"]
@@ -1109,6 +1134,54 @@ class TwoPhaseSolver(FluidSolver):
             cb.sdf_vals = torch.stack([b.sdf_val for b in cb.bodies])
         base = _forces.forces_method2_3d if fn3d else _forces.forces_method2
         base(self, *vels, p, iteration)                # REAL pressure → emergent
+
+    def _force_density_face(self):
+        """The projection's face densities, for the control-volume force
+        readout (its fluid-weight, momentum and convective-flux terms).
+
+        ``(ndim, *grid)`` in the velocity layout: ``[d][i]`` is the d-face at
+        the low side of cell ``i`` (face 0 copies cell 0, as ``_face_mean``).
+        The rule is the one ``_rescale_kernel_coeffs_two_phase`` gives the
+        projection: the face mean of ``1/rho`` over the cell's fluid part
+        (harmonic in ``rho``), weighted by ``mu0`` with
+        ``face_density_fluid_weighted``.  Under the uniform ``dt*g`` body force
+        the discrete pressure balances ``rho_face*g`` face by face, so this is
+        the density that weighs the fluid inside the readout contour
+        consistently with the pressure on it; the cell density does not (in
+        the last water row at a waterline it is ``rho_water`` while the face
+        above is ~``2*rho_air``).  Called between the projection and the VOF
+        step, so it sees the projection's ``alpha``.
+
+        ``rho_solid`` is not included: the readout weighs the fluid part only
+        (``mu0``-weighted in the kernel), and a ``rho_solid`` run keeps the
+        surface readout by default (not validated with the control volume).
+
+        ``None`` when the projection runs with the uniform ``solver.rho``
+        (equal phase densities and no ``rho_solid``): the readout then uses
+        ``self.rho``.
+        """
+        tp = self.two_phase
+        if tp.rho_water == tp.rho_air and self._rho_solid is None:
+            return None
+        a_f = self._alpha_fluid_cc()
+        q = 1.0 / (a_f * tp.rho_water + (1.0 - a_f) * tp.rho_air)
+        mu0 = self._mu0_cc() if self._face_density_fluid_weighted else None
+        out = torch.empty((self.ndim,) + tuple(q.shape), dtype=q.dtype,
+                          device=q.device)
+        for d in range(self.ndim):
+            lo = _sl(self.ndim, d, slice(None, -1))
+            hi = _sl(self.ndim, d, slice(1, None))
+            inv = out[d]
+            inv.copy_(q)
+            if mu0 is None:                      # _kernel_face_mean
+                inv[hi] = 0.5 * (q[lo] + q[hi])
+            else:                                # _kernel_face_mean_fluid_weighted
+                wl, wr = mu0[lo], mu0[hi]
+                den = wl + wr
+                inv[hi] = torch.where(den > 0,
+                                      (wl * q[lo] + wr * q[hi]) / den.clamp(min=1e-30),
+                                      0.5 * (q[lo] + q[hi]))
+        return out.reciprocal_()
 
     def forces_method2(self, u, v, p, iteration):
         self._two_phase_forces(False, (u, v), p, iteration)

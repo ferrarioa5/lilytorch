@@ -20,14 +20,16 @@
 #include <c10/util/ArrayRef.h>
 #include "common/poisson_gauge.h"
 
-extern "C" {
-PyObject* PyInit__C(void) {
+// PyMODINIT_FUNC = extern "C" + exported symbol.  Linux exports every symbol
+// by default, but a Windows .pyd exports only __declspec(dllexport) ones, so
+// a bare `PyObject* PyInit__C` fails there with "does not define module
+// export function".
+PyMODINIT_FUNC PyInit__C(void) {
     static struct PyModuleDef module_def = {
         PyModuleDef_HEAD_INIT,
         "_C", NULL, -1, NULL,
     };
     return PyModule_Create(&module_def);
-}
 }
 
 namespace lilytorch_kernels {
@@ -273,6 +275,46 @@ TORCH_LIBRARY(lilytorch_kernels, m) {
         " int Mx, int My, int Mz,"
         " int interp_method,"
         " float sample_offset_pressure, float sample_offset_friction,"
+        " Tensor(a!) out"
+        ") -> ()");
+
+    // Control-volume readout (common/cv_forces.h): wall pressure, the
+    // contour terms (stress, ring pressure, momentum flux, ring weight) and
+    // the fluid momentum inside the contour, per body.  out: (B, 9) in 2-D,
+    // (B, 18) in 3-D, float64; the caller adds -d/dt of the momentum group.
+    // rho_face: a 1-element placeholder (uniform density, rho_field), or the
+    // projection's face densities (D, *grid) for variable density.
+    m.def(
+        "streaming_sdf_forces_cv_3d("
+        "Tensor F_flat, Tensor F_offsets,"
+        " Tensor body_shapes, Tensor body_meta, Tensor kin,"
+        " Tensor aabb_lo, Tensor aabb_dim,"
+        " Tensor gx, Tensor gy, Tensor gz, float h_grid,"
+        " int max_vol_per_body,"
+        " Tensor sdf_cc, int interp_method,"
+        " Tensor u, Tensor v, Tensor w, Tensor p,"
+        " Tensor nu_rho_field, Tensor rho_field, Tensor rho_face,"
+        " float eps_body, float sample_offset_pressure, float cv_offset,"
+        " float gravity_x, float gravity_y, float gravity_z, float cell_vol,"
+        " int force_submethod, float ph_tau,"
+        " Tensor owner_cc,"
+        " Tensor(a!) out"
+        ") -> ()");
+
+    m.def(
+        "streaming_sdf_forces_cv_2d("
+        "Tensor F_flat, Tensor F_offsets,"
+        " Tensor body_shapes, Tensor body_meta, Tensor kin,"
+        " Tensor aabb_lo, Tensor aabb_dim,"
+        " Tensor gx, Tensor gy, float h_grid,"
+        " int max_vol_per_body,"
+        " Tensor sdf_cc, int interp_method,"
+        " Tensor u, Tensor v, Tensor p,"
+        " Tensor nu_rho_field, Tensor rho_field, Tensor rho_face,"
+        " float eps_body, float sample_offset_pressure, float cv_offset,"
+        " float gravity_x, float gravity_y, float cell_vol,"
+        " int force_submethod, float ph_tau,"
+        " Tensor owner_cc,"
         " Tensor(a!) out"
         ") -> ()");
 

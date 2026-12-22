@@ -21,8 +21,8 @@ import torch
 class NativeWholeStepGraphRunner:
     """Keyed ``torch.cuda.CUDAGraph`` runner for the pre-Poisson region.
 
-    ``run(key, device, issue, stage)``: capture on the second sighting of a
-    key, replay thereafter.
+    ``run(key, device, issue, stage)``: run eagerly for the first three
+    sightings of a key (warm-up), capture on the fourth, replay thereafter.
 
     * **What is recorded.**  Stream capture records whatever ``issue()``
       enqueues on torch's CURRENT CUDA stream — native ``TORCH_LIBRARY``
@@ -64,7 +64,7 @@ class NativeWholeStepGraphRunner:
         self._use_cuda_graph = use_cuda_graph
 
     def run(self, key, device, issue, stage=None):
-        """Capture (on 2nd sighting) or replay (subsequent) the region.
+        """Capture (on 4th sighting) or replay (subsequent) the region.
 
         Parameters
         ----------

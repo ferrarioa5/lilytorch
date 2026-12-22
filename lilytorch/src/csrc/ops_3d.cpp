@@ -31,6 +31,7 @@
 
 #include "common/bc_ops.h"
 #include "common/interp.h"
+#include "common/cv_forces.h"
 
 namespace lilytorch_kernels {
 
@@ -605,8 +606,92 @@ void streaming_sdf_forces_post_3d_cpu(
     });
 }
 
+// =====================================================================
+//  Control-volume readout, CPU twin of forces_cv_3d_kernel.  The per-cell
+//  arithmetic is common/cv_forces.h; body-then-cell order with double
+//  accumulation, as streaming_sdf_forces_post_3d_cpu.
+// =====================================================================
+void streaming_sdf_forces_cv_3d_cpu(
+    const at::Tensor& F_flat, const at::Tensor& F_offsets,
+    const at::Tensor& body_shapes, const at::Tensor& body_meta, const at::Tensor& kin,
+    const at::Tensor& aabb_lo, const at::Tensor& aabb_dim,
+    const at::Tensor& gx, const at::Tensor& gy, const at::Tensor& gz,
+    const double h_grid, const int64_t /*max_vol_per_body*/,
+    const at::Tensor& sdf_cc, const int64_t interp_method,
+    const at::Tensor& u, const at::Tensor& v, const at::Tensor& w, const at::Tensor& p,
+    const at::Tensor& nu_rho_field, const at::Tensor& rho_field, const at::Tensor& rho_face,
+    const double eps_body, const double sample_offset_pressure, const double cv_offset,
+    const double gravity_x, const double gravity_y, const double gravity_z,
+    const double cell_vol,
+    const int64_t force_submethod, const double ph_tau,
+    const at::Tensor& owner_cc, at::Tensor out)
+{
+    const int B = (int)aabb_dim.size(0);
+    if (B <= 0) return;
+    TORCH_CHECK(out.scalar_type() == at::kDouble && out.size(1) == cvf::kOut3d,
+                "streaming_sdf_forces_cv_3d_cpu: out must be float64 (B, 18)");
+    TORCH_CHECK(rho_field.scalar_type() == F_flat.scalar_type()
+                && nu_rho_field.scalar_type() == F_flat.scalar_type(),
+                "streaming_sdf_forces_cv_3d_cpu: rho/nu_rho fields must match the solver dtype");
+    // rho_face: a placeholder (numel <= 1) or the 3 face-density grids.
+    const bool has_rho_face = rho_face.numel() > 1;
+    TORCH_CHECK(!has_rho_face || (rho_face.scalar_type() == F_flat.scalar_type()
+                                  && rho_face.numel() == 3 * sdf_cc.numel()),
+                "streaming_sdf_forces_cv_3d_cpu: rho_face must be a (3, *grid) tensor of the solver dtype");
+    const int32_t* owner = (owner_cc.numel() > 1) ? owner_cc.data_ptr<int32_t>() : nullptr;
+    const bool body_normal = (force_submethod == 2);
+
+    AT_DISPATCH_FLOATING_TYPES(F_flat.scalar_type(), "streaming_sdf_forces_cv_3d_cpu", [&] {
+        auto F_c = F_flat.contiguous(); auto gx_c = gx.contiguous(); auto gy_c = gy.contiguous();
+        auto gz_c = gz.contiguous(); auto sdf_c = sdf_cc.contiguous();
+        auto u_c = u.contiguous(); auto v_c = v.contiguous(); auto w_c = w.contiguous();
+        auto p_c = p.contiguous(); auto nr_c = nu_rho_field.contiguous(); auto rh_c = rho_field.contiguous();
+        auto rf_c = rho_face.contiguous();
+        cvf::Args3d<scalar_t> A;
+        A.F_flat = F_c.data_ptr<scalar_t>(); A.F_offsets = F_offsets.data_ptr<int64_t>();
+        A.body_shapes = body_shapes.data_ptr<int64_t>(); A.body_meta = body_meta.data_ptr<scalar_t>();
+        A.kin = kin.data_ptr<scalar_t>();
+        A.aabb_lo = aabb_lo.data_ptr<int64_t>(); A.aabb_dim = aabb_dim.data_ptr<int64_t>();
+        A.gx = gx_c.data_ptr<scalar_t>(); A.gy = gy_c.data_ptr<scalar_t>(); A.gz = gz_c.data_ptr<scalar_t>();
+        A.sdf_cc = sdf_c.data_ptr<scalar_t>(); A.owner_cc = owner;
+        A.u = u_c.data_ptr<scalar_t>(); A.v = v_c.data_ptr<scalar_t>(); A.w = w_c.data_ptr<scalar_t>();
+        A.p = p_c.data_ptr<scalar_t>();
+        A.nu_rho = nr_c.data_ptr<scalar_t>(); A.rho = rh_c.data_ptr<scalar_t>();
+        A.rho_face = has_rho_face ? rf_c.data_ptr<scalar_t>() : nullptr;
+        A.nu_rho_size = nu_rho_field.numel(); A.rho_size = rho_field.numel();
+        A.Ngx = (int)gx.numel(); A.Ngy = (int)gy.numel(); A.Ngz = (int)gz.numel(); A.B = B;
+        A.interp_method = (int)interp_method;
+        A.inv_h = (scalar_t)(1.0 / h_grid); A.inv_eps = (scalar_t)(1.0 / eps_body);
+        A.eps = (scalar_t)eps_body;
+        A.off_pres = (scalar_t)sample_offset_pressure; A.off_cv = (scalar_t)cv_offset;
+        A.blend_eps = (scalar_t)ph_tau;
+        A.cut_lo = (scalar_t)(std::min(sample_offset_pressure, 0.0) - eps_body - h_grid);
+        A.cut_m = (scalar_t)(-eps_body - h_grid);
+        A.grav_x = (scalar_t)gravity_x; A.grav_y = (scalar_t)gravity_y; A.grav_z = (scalar_t)gravity_z;
+
+        const int64_t* lo = A.aabb_lo; const int64_t* dim = A.aabb_dim;
+        double* outp = out.data_ptr<double>();
+        for (int b = 0; b < B; ++b) {
+            const int Ai = (int)dim[b*3], Aj = (int)dim[b*3+1], Ak = (int)dim[b*3+2];
+            const int vol = Ai * Aj * Ak;
+            if (vol <= 0) continue;
+            const int i0 = (int)lo[b*3], j0 = (int)lo[b*3+1], k0 = (int)lo[b*3+2];
+            double acc[cvf::kOut3d];
+            for (int c = 0; c < cvf::kOut3d; ++c) acc[c] = 0.0;
+            for (int local = 0; local < vol; ++local) {
+                const int di = local / (Aj * Ak), rem = local - di * (Aj * Ak);
+                const int dj = rem / Ak, dk = rem - dj * Ak;
+                if (body_normal) cvf::cell_3d<scalar_t, true >(A, b, i0 + di, j0 + dj, k0 + dk, acc);
+                else             cvf::cell_3d<scalar_t, false>(A, b, i0 + di, j0 + dj, k0 + dk, acc);
+            }
+            for (int c = 0; c < cvf::kOut3d; ++c) outp[b*cvf::kOut3d + c] += acc[c] * cell_vol;
+        }
+    });
+}
+
 TORCH_LIBRARY_IMPL(lilytorch_kernels, CPU, m) {
     m.impl("streaming_sdf_forces_post_3d",   &streaming_sdf_forces_post_3d_cpu);
+    m.impl("streaming_sdf_forces_cv_3d",     &streaming_sdf_forces_cv_3d_cpu);
     m.impl("apply_bcs_3d",                   &apply_bcs_3d_cpu);
     m.impl("interp_3d",                 &interp_3d_cpu);
 }
